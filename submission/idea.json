@@ -1,0 +1,12 @@
+{
+  "evidence_task_ids": [
+    "dev-dedupe-0ca8583033",
+    "dev-dedupe-8b4a15e2ea",
+    "dev-dedupe-d3da4beb4a"
+  ],
+  "hypothesis": "Agent sửa được ví dụ giữ thứ tự cho số nguyên nhưng chưa bao quát toàn bộ hợp đồng dedupe. Cả ba tác vụ dev đều yêu cầu giữ lần xuất hiện đầu tiên và nhận cả list. Source dùng sorted(set(items)), vừa đổi thứ tự vừa phụ thuộc vào khả năng băm của phần tử.",
+  "lesson": "For deduplication, discard the configured sentinel and compare items by equality so list values are supported. Retain the first occurrence in encounter order and apply reverse only after deduplication.",
+  "predicted_delta_pp": 5,
+  "predicted_token_change_pct": 10,
+  "target_cluster": "dedupe:edge_order"
+}
