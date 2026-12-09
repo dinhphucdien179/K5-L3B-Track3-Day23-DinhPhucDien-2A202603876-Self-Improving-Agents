@@ -1,6 +1,8 @@
+from math import comb
+
 # Cho sẵn: TraceRow.from_dict (harness/contracts.py) kiểm schema, kiểu và token
 # của một dòng trace. paired_bootstrap_ci (harness/stats.py) cố định cách lấy mẫu.
-from harness.contracts import TraceRow
+from harness.contracts import TraceRow, is_hash
 from harness.stats import paired_bootstrap_ci
 
 
@@ -29,7 +31,55 @@ def check_integrity(base: list[dict], cand: list[dict], lock: dict) -> None:
 
     Xem docs/GUIDE.md § CP4, docs/CONTRACTS.md § Bằng chứng gate.
     """
-    raise NotImplementedError("TODO T4: check_integrity")
+    try:
+        tasks = lock["tasks"]
+        if not isinstance(tasks, dict) or not tasks or not is_hash(lock["lock_hash"]):
+            raise EvidenceError("Khóa thiếu tác vụ hoặc mã băm hợp lệ")
+        order = {task_id: i for i, task_id in enumerate(sorted(tasks))}
+        expected_hashes = {key: lock[key] for key in ("evaluator_hash", "budget_hash", "lock_hash")}
+        conditions = None
+        for version, rows, config_key, branch in (
+            ("v0", base, "base_hash", 0),
+            ("v1", cand, "cand_hash", 1),
+        ):
+            seen = set()
+            for row in rows:
+                trace = TraceRow.from_dict(row)
+                task_id = trace.task_id
+                if not isinstance(task_id, str) or task_id not in tasks or task_id in seen:
+                    raise EvidenceError(f"{version} có task_id không hợp lệ hoặc trùng: {task_id}")
+                seen.add(task_id)
+                if trace.split != "val" or trace.version != version:
+                    raise EvidenceError(f"Nhãn split hoặc phiên bản sai ở {version}/{task_id}")
+                task = tasks[task_id]
+                hashes = {**expected_hashes, "config_hash": lock[config_key], "task_hash": task["sha256"]}
+                if (any(getattr(trace, key) != value for key, value in hashes.items())
+                        or trace.family != task["family"] or trace.protected is not task["protected"]):
+                    raise EvidenceError(f"Trace khác khóa ở {version}/{task_id}")
+
+                call_ids = trace.usage.get("call_ids")
+                if (not isinstance(call_ids, list) or not 1 <= len(call_ids) <= 3
+                        or any(not isinstance(call_id, str) or not call_id for call_id in call_ids)
+                        or len(set(call_ids)) != len(call_ids)):
+                    raise EvidenceError(f"Danh sách call_id không hợp lệ ở {version}/{task_id}")
+                if (not isinstance(trace.model, str) or not isinstance(trace.run_id, str) or not trace.run_id):
+                    raise EvidenceError(f"Model hoặc run_id không hợp lệ ở {version}/{task_id}")
+                current = (trace.mode, trace.model, trace.seed, trace.run_id)
+                if conditions is None:
+                    conditions = current
+                if current != conditions:
+                    raise EvidenceError("Hai nhánh phải dùng cùng mode, model, seed và run_id")
+
+                i = order[task_id]
+                expected_order = 2 * i + (branch + i) % 2
+                if type(trace.pair_order) is not int or trace.pair_order != expected_order:
+                    raise EvidenceError(f"Sai thứ tự chạy theo cặp ở {version}/{task_id}")
+            if seen != tasks.keys():
+                raise EvidenceError(f"{version} thiếu tác vụ trong khóa")
+    except EvidenceError:
+        raise
+    except (KeyError, TypeError, ValueError) as exc:
+        raise EvidenceError("Khóa hoặc trace val không đúng cấu trúc") from exc
 
 
 def paired_table(base, cand, protected: set[str]) -> dict:
@@ -42,7 +92,21 @@ def paired_table(base, cand, protected: set[str]) -> dict:
 
     Xem docs/STATS.md § Bảng ghép cặp.
     """
-    raise NotImplementedError("TODO T4: paired_table")
+    after = {row["task_id"]: row for row in cand}
+    table = {"n11": 0, "b": 0, "c": 0, "n00": 0, "c_protected": 0, "flips": []}
+    outcomes = {(True, True): "n11", (False, True): "b", (True, False): "c", (False, False): "n00"}
+    for row in sorted(base, key=lambda item: item["task_id"]):
+        task_id = row["task_id"]
+        outcome = outcomes[row["passed"], after[task_id]["passed"]]
+        table[outcome] += 1
+        if outcome in {"b", "c"}:
+            is_protected = task_id in protected
+            table["flips"].append(
+                {"task_id": task_id, "family": row["family"], "direction": outcome, "protected": is_protected}
+            )
+            if outcome == "c" and is_protected:
+                table["c_protected"] += 1
+    return table
 
 
 def mcnemar_exact(b: int, c: int) -> float:
@@ -53,7 +117,13 @@ def mcnemar_exact(b: int, c: int) -> float:
 
     Xem docs/STATS.md § McNemar exact.
     """
-    raise NotImplementedError("TODO T4: mcnemar_exact")
+    if type(b) is not int or type(c) is not int or min(b, c) < 0:
+        raise ValueError("b và c phải là số nguyên không âm")
+    disagreements = b + c
+    if disagreements == 0:
+        return 1.0
+    tail = sum(comb(disagreements, i) for i in range(min(b, c) + 1))
+    return min(1.0, (2 * tail) / (2 ** disagreements))
 
 
 def decide(stats: dict, prereg: dict) -> tuple[str, list[str]]:
@@ -67,4 +137,18 @@ def decide(stats: dict, prereg: dict) -> tuple[str, list[str]]:
 
     Xem docs/BENCHMARK.md § Ngưỡng, docs/CONTRACTS.md § Bằng chứng gate.
     """
-    raise NotImplementedError("TODO T4: decide")
+    gain = stats["b"] - stats["c"]
+    reasons = []
+    if gain < prereg["min_net_gain"]:
+        reasons.append(f"Tăng ròng b − c = {gain}, dưới mức tối thiểu {prereg['min_net_gain']}")
+    for key, threshold, label in (
+        ("c", "max_broken", "Số bài hồi quy c"),
+        ("c_protected", "max_protected_broken", "Số bài hồi quy protected"),
+        ("critical", "max_critical", "Số lỗi nghiêm trọng"),
+        ("token_increase_pct", "max_token_increase_pct", "Mức tăng token (%)"),
+    ):
+        if stats[key] > prereg[threshold]:
+            reasons.append(f"{label} = {stats[key]}, vượt ngưỡng {prereg[threshold]}")
+    if prereg["require_significance"] and stats["p_value"] > prereg["alpha"]:
+        reasons.append(f"p McNemar = {stats['p_value']}, vượt alpha {prereg['alpha']}")
+    return ("REJECT" if reasons else "ACCEPT"), reasons
